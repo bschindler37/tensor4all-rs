@@ -123,3 +123,5 @@ Unlike issue-1513 (which builds `git archive` snapshots of three revisions with 
 dirs), only HEAD is measured, so `run.py` copies `compress.rs` into
 `crates/tensor4all-treetn/examples/` for the build with the shared `CARGO_TARGET_DIR` and
 removes it again; the binary goes to `target/issue-1538/`, which is deleted afterwards.
+
+See [profile.md](profile.md) for where the chain arm spends its time (dominated by an element-wise host permutation in the QR/SVD wrappers).
