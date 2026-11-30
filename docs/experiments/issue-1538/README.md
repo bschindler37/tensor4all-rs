@@ -125,3 +125,53 @@ dirs), only HEAD is measured, so `run.py` copies `compress.rs` into
 removes it again; the binary goes to `target/issue-1538/`, which is deleted afterwards.
 
 See [profile.md](profile.md) for where the chain arm spends its time (dominated by an element-wise host permutation in the QR/SVD wrappers).
+
+## After #1557
+
+Rerun of the identical benchmark (`run.py --suffix=-after-1557`: same seed 1538, same input trains,
+tolerances, χ set, 21/11 timed rounds, same error measure) on this branch merged with
+`origin/perf/1538-core-permute-strided` (74b0e064: strided host permutation, current main).
+Results: [results-after-1557.csv](results-after-1557.csv), [summary-after-1557.md](summary-after-1557.md);
+first run kept in `results.csv`.
+
+**Ranks and errors are unchanged:** all 595 rows (7 χ × 17 tolerances × 5 arms) have identical link
+dims, identical relative Frobenius error and identical max-abs error (string-equal in the csv),
+so the fix is bit-identical and the inputs are the same trains.
+
+Time in ms at tol = 1e-4, before → after (ratio > 1: simplett faster):
+
+| χ | simplett before → after | chain total before → after | chain compress-only before → after | `truncate_in` tail-sum before → after | chain/simplett before → after |
+|---|---|---|---|---|---|
+| 2 | 0.15 → 0.16 | 0.53 → 0.51 | 0.39 → 0.37 | 1.89 → 1.99 | 3.53 → 3.26 |
+| 4 | 0.24 → 0.25 | 0.74 → 0.63 | 0.60 → 0.47 | 2.09 → 2.19 | 3.08 → 2.48 |
+| 8 | 0.54 → 0.57 | 1.38 → 0.96 | 1.17 → 0.74 | 2.47 → 2.61 | 2.56 → 1.68 |
+| 16 | 1.40 → 1.46 | 3.02 → 1.72 | 2.69 → 1.37 | 3.39 → 3.54 | 2.16 → 1.18 |
+| 32 | 4.08 → 4.25 | 7.40 → 3.81 | 6.79 → 3.17 | 5.65 → 5.85 | 1.81 → 0.90 |
+| 64 | 10.75 → 14.67 | 16.16 → 9.68 | 15.08 → 8.55 | 9.39 → 11.43 | 1.50 → 0.66 |
+| 128 | 20.07 → 20.39 | 25.45 → 12.44 | 23.94 → 10.97 | 13.19 → 13.02 | 1.27 → 0.61 |
+
+Median over the 17 tolerances of (arm time)/(simplett time), before → after:
+
+| χ | chain/simplett total | chain compress-only/simplett | tail-sum/simplett |
+|---|---|---|---|
+| 2 | 3.47 → 3.16 | 2.57 → 2.26 | 12.24 → 12.11 |
+| 4 | 3.00 → 2.31 | 2.35 → 1.65 | 8.05 → 8.03 |
+| 8 | 2.53 → 1.58 | 2.09 → 1.14 | 4.42 → 4.44 |
+| 16 | 2.25 → 1.18 | 1.94 → 0.91 | 2.47 → 2.46 |
+| 32 | 1.91 → 0.96 | 1.73 → 0.78 | 1.62 → 1.71 |
+| 64 | 1.59 → 0.86 | 1.48 → 0.74 | 1.06 → 1.07 |
+| 128 | 1.33 → 0.66 | 1.25 → 0.58 | 0.77 → 0.76 |
+The gap narrowed a lot but not at the smallest χ. The chain route went from 1.3–3.5× slower than
+simplett to faster from χ ≥ 32 (0.9× at χ=32, 0.66× at χ=64, 0.61× at χ=128 at tol 1e-4) and about
+parity at χ=16 (1.18×, median over tolerances 1.18×); at χ ≤ 8 it is still slower (3.3× at χ=2,
+2.5× at χ=4, 1.7× at χ=8 at tol 1e-4; medians 3.2 / 2.3 / 1.6). The `truncate_in` tail-sum arm is
+unchanged (it does not take the fixed path). simplett itself measured 3–6% slower in this run
+(χ=64: +12% median over tolerances, +36% at 1e-4), so part of the ratio improvement at large χ is drift of the
+simplett baseline in the other direction; the chain's own times fell by 1.4–2.0× at χ ≥ 8.
+
+What the new profile shows ([profile-after-1557.md](profile-after-1557.md)): the host permute dropped
+to ≈ 5% of the chain and allocator share from 55% to 9–46%; at χ ≥ 32 the chain is arithmetic
+dominated. The remaining small-χ overhead is the fixed cost per bond: graph/validation bookkeeping
+(37% at χ=2, 22% at χ=8), generic labelled contraction (`contract_session`, ≈ 33% inclusive),
+`index_select` truncation copies (5–13%, 17% at χ=32) and `DynIndex` creation (≈ 2%), roughly
+25 µs per bond at χ=2 against ≈ 10 µs for simplett. Conversions are unchanged and small.

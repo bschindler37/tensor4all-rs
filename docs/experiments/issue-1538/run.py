@@ -116,13 +116,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--L", type=int, default=16)
     ap.add_argument("--no-build", action="store_true")
+    ap.add_argument("--suffix", default="", help="output file suffix, e.g. -after-1557 (results<suffix>.csv, summary<suffix>.md)")
     ap.add_argument("--summarize-only", action="store_true", help="rebuild summary.md from results.csv")
     ap.add_argument("--chis", type=int, nargs="*", default=CHIS)
     args = ap.parse_args()
     if args.summarize_only:
         cols = HEADER.split(",")
-        lines = (HERE / "results.csv").read_text().splitlines()[1:]
-        (HERE / "summary.md").write_text(summarize([dict(zip(cols, l.split(","))) for l in lines]))
+        lines = (HERE / f"results{args.suffix}.csv").read_text().splitlines()[1:]
+        (HERE / f"summary{args.suffix}.md").write_text(summarize([dict(zip(cols, l.split(","))) for l in lines]))
         return
     if not args.no_build:
         build()
@@ -137,9 +138,9 @@ def main():
         assert r.returncode == 0, r.stderr
         lines += r.stdout.splitlines()
         print(f"chi={chi} done", flush=True)
-    (HERE / "results.csv").write_text(HEADER + "\n" + "\n".join(lines) + "\n")
+    (HERE / f"results{args.suffix}.csv").write_text(HEADER + "\n" + "\n".join(lines) + "\n")
     cols = HEADER.split(",")
-    (HERE / "summary.md").write_text(summarize([dict(zip(cols, l.split(","))) for l in lines]))
+    (HERE / f"summary{args.suffix}.md").write_text(summarize([dict(zip(cols, l.split(","))) for l in lines]))
     shutil.rmtree(SCRATCH, ignore_errors=True)
 
 
