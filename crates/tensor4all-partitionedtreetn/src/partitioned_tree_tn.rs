@@ -4,10 +4,15 @@ mod builder;
 mod coverage;
 mod evaluate;
 mod groups;
+mod lanes_add;
+mod lanes_map;
+mod lanes_truncate;
 mod map;
 mod materialize;
 mod restrict;
 mod summaries;
+
+pub use lanes_truncate::truncate_adaptive_on_lanes;
 
 pub(crate) use coverage::{
     canonicalize_coverage, derive_contraction_coverage, disjoint_cover, ensure_covered,
@@ -1546,7 +1551,12 @@ where
         ensure_refinement_within(atoms.len(), limit)?;
         let left = self.refine_to(&atoms)?;
         let right = other.refine_to(&atoms)?;
-        left.add_patchwise(&right, truncation)
+        let mut summed = left.add_patchwise(&right, truncation)?;
+        // `refine_to` narrows each coverage to the atoms, which would drop
+        // known-zero cells that lie in no patch; keep the documented
+        // intersection of the operands' coverages instead.
+        summed.coverage = intersect_coverages(self.coverage(), other.coverage());
+        Ok(summed)
     }
 
     fn add_patchwise(
