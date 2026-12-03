@@ -4,6 +4,9 @@
 //! Arms per case (same function, same options, same seed):
 //! - `unbatched`: `crossinterpolate2(f, None, ..)`;
 //! - `batched`:   `crossinterpolate2(f, Some(batched), ..)`, where `batched` evaluates `f` per entry;
+//! - `batched_cached`: as `batched`, but the callback answers from a caller-side
+//!   `MultiIndexCache<f64>` keyed on the site index and evaluates only misses (the "cached scalar
+//!   adapter" baseline of #1463; `evaluations` then counts distinct points);
 //! - `matrix1x1`: `crossinterpolate2_matrix` with shape 1 x 1 and the same function: the same
 //!   interpolant as the scalar arms (two extra boundary sites of dimension 1), so the difference
 //!   to `batched` is the cost of the matrix entry's request/cache path;
@@ -15,7 +18,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use tensor4all_core::MultiIndex;
+use std::cell::RefCell;
+
+use tensor4all_core::{MultiIndex, MultiIndexCache};
 use tensor4all_tensorci::{crossinterpolate2, crossinterpolate2_matrix, MatrixShape, TCI2Options};
 
 struct Counting;
@@ -105,6 +110,51 @@ fn options() -> TCI2Options {
     TCI2Options { tolerance: 1e-8, max_iter: 30, seed: Some(1), ..TCI2Options::default() }
 }
 
+fn run_scalar_cached(case: &Case) -> Row {
+    let evals = Cell::new(0usize);
+    let bcalls = Cell::new(0usize);
+    let bentries = Cell::new(0usize);
+    let (a0, r0, b0) = counters();
+    let t = Instant::now();
+    let cache = RefCell::new(MultiIndexCache::<f64>::new(&case.local_dims).expect("cache key"));
+    let lookup = |x: &MultiIndex| -> f64 {
+        let mut c = cache.borrow_mut();
+        match c.get(x).expect("in range") {
+            Some(v) => v,
+            None => {
+                evals.set(evals.get() + 1);
+                let v = (case.f)(x);
+                c.insert(x, v).expect("in range");
+                v
+            }
+        }
+    };
+    let f = |x: &MultiIndex| lookup(x);
+    let fb = |xs: &[MultiIndex]| -> Vec<f64> {
+        bcalls.set(bcalls.get() + 1);
+        bentries.set(bentries.get() + xs.len());
+        xs.iter().map(&lookup).collect()
+    };
+    let pivot = vec![vec![0; case.local_dims.len()]];
+    let res = crossinterpolate2(f, Some(fb), case.local_dims.clone(), pivot, options()).expect("fit");
+    drop(cache);
+    let ms = t.elapsed().as_secs_f64() * 1e3;
+    let (a1, r1, b1) = counters();
+    Row {
+        allocs: a1 - a0,
+        reallocs: r1 - r0,
+        bytes: b1 - b0,
+        ms,
+        rank: res.tci.rank(),
+        sweeps: res.errors.len(),
+        last_error: res.errors.last().copied().unwrap_or(f64::NAN),
+        evaluations: evals.get(),
+        batched_entries: bentries.get(),
+        batched_calls: bcalls.get(),
+        entry_requests: 0,
+    }
+}
+
 fn run_scalar(case: &Case, batched: bool) -> Row {
     let evals = Cell::new(0usize);
     let bcalls = Cell::new(0usize);
@@ -191,19 +241,40 @@ fn run_matrix(case: &Case, n: usize) -> Row {
 }
 
 fn main() {
-    let reps: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(7);
+    let args: Vec<String> = std::env::args().collect();
     let cases = [
         Case { name: "lorentz5d_d10", local_dims: vec![10; 5], f: lorentz5d },
         Case { name: "grouped3x4_d2", local_dims: vec![2; 12], f: grouped3x4 },
         Case { name: "quantics20_d2", local_dims: vec![2; 20], f: quantics20 },
         Case { name: "grouped3x8_d2", local_dims: vec![2; 24], f: grouped3x8 },
     ];
+    // Profiling mode: `probe loop <case> <arm> <seconds>` repeats one fit for the given time.
+    if args.get(1).map(String::as_str) == Some("loop") {
+        let case = cases.iter().find(|c| c.name == args[2]).expect("case");
+        let secs: f64 = args[4].parse().expect("seconds");
+        let t = Instant::now();
+        let mut fits = 0usize;
+        while t.elapsed().as_secs_f64() < secs {
+            let _ = match args[3].as_str() {
+                "unbatched" => run_scalar(case, false),
+                "batched" => run_scalar(case, true),
+                "batched_cached" => run_scalar_cached(case),
+                "matrix1x1" => run_matrix(case, 1),
+                _ => run_matrix(case, 2),
+            };
+            fits += 1;
+        }
+        eprintln!("{fits} fits");
+        return;
+    }
+    let reps: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5);
     println!("case,arm,allocs,reallocs,alloc_bytes,median_ms,min_ms,rank,sweeps,last_error,evaluations,batched_calls,batched_entries,entry_requests");
     for case in &cases {
-        for arm in ["unbatched", "batched", "matrix1x1", "matrix2x2"] {
+        for arm in ["unbatched", "batched", "batched_cached", "matrix1x1", "matrix2x2"] {
             let run = || match arm {
                 "unbatched" => run_scalar(case, false),
                 "batched" => run_scalar(case, true),
+                "batched_cached" => run_scalar_cached(case),
                 "matrix1x1" => run_matrix(case, 1),
                 _ => run_matrix(case, 2),
             };
