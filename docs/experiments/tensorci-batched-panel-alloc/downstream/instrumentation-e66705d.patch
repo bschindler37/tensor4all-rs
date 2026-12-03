@@ -1,0 +1,370 @@
+--- a/crates/tensor4all-tensorci/src/globalpivot.rs
++++ b/crates/tensor4all-tensorci/src/globalpivot.rs
+@@ -288,7 +288,10 @@
+                 100,
+                 10.0 * threshold,
+                 |_site, points| {
++                    let g = crate::prof::span(crate::prof::Ph::GpTT);
+                     let tt_values = tt_cache.evaluate_many(points, None)?;
++                    drop(g);
++                    let _gf = crate::prof::span(crate::prof::Ph::GpF);
+                     points
+                         .iter()
+                         .zip(tt_values)
+--- a/crates/tensor4all-tensorci/src/lib.rs
++++ b/crates/tensor4all-tensorci/src/lib.rs
+@@ -70,6 +70,8 @@
+ pub mod integration;
+ pub mod optfirstpivot;
+ pub mod prelude;
++#[allow(missing_docs)]
++pub mod prof;
+ pub mod tensorci1;
+ pub mod tensorci2;
+ 
+--- a/crates/tensor4all-tensorci/src/prof.rs
++++ b/crates/tensor4all-tensorci/src/prof.rs
+@@ -0,0 +1,163 @@
++//! SPIKE ONLY: exclusive-time and allocation accounting per (parent phase, phase). Compiled to nothing without `prof`.
++#![allow(missing_docs)]
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(usize)]
++pub enum Ph {
++    Root = 0,
++    Init,
++    Panel,      // one update_pivots call (self = misc)
++    PanelSets,  // kronecker + extra unions
++    PanelIdx,   // all_indices Vec<MultiIndex> (clone+extend per point)
++    PanelBatch, // batch_fn call (self = wrapper: requests Vec)
++    PanelFill,  // copy into pi + max sample
++    Luci,       // luci_factors_owned
++    SetsUpdate, // i_set/j_set clones
++    SiteUpd,    // 2-site tensors from factors
++    FillSites,  // fill_site_tensors (self = misc)
++    FsEval,     // Pi1/P evaluation loops (self; callbacks nested)
++    FsSolve,    // solve
++    FsAssemble, // tensor assembly
++    ToTT,       // to_tensor_train in the loop
++    Global,     // find_global_pivots (self = misc)
++    GpTT,       // TTCache evaluate_many
++    GpF,        // f(point) calls in the walk (entries nested)
++    AddGlobal,  // add_global_pivots
++    Final1Site, // final sweep1site
++    EntAll,     // SourceState::entries (self = misc)
++    EntLookup,  // dedup + cache.get
++    EntCb,      // user callback
++    EntInsert,  // Arc<[T]> + cache.insert
++    EntValues,  // result gather
++    BatchWrap,  // batched closure request building
++    Single,     // single closure
++    Sampler,    // the sampler proper (spike replica)
++    N,
++}
++pub const N: usize = Ph::N as usize;
++pub const NAMES: [&str; N] = [
++    "root", "init", "panel(misc)", "panel.sets", "panel.idx", "panel.batch(misc)", "panel.fill", "luci", "sets.update", "site.update", "fillsites(misc)",
++    "fs.eval(misc)", "fs.solve", "fs.assemble", "to_tt", "global(misc)", "gp.tt_eval", "gp.f(misc)", "add_global", "final1site", "entries(misc)",
++    "ent.lookup", "ent.callback", "ent.insert", "ent.values", "batch.wrap", "single(misc)", "sampler",
++];
++
++#[cfg(feature = "prof")]
++mod imp {
++    use super::*;
++    use std::cell::RefCell;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::time::Instant;
++
++    static HOOK: AtomicUsize = AtomicUsize::new(0);
++    pub fn set_alloc_hook(f: fn() -> (u64, u64)) {
++        HOOK.store(f as usize, Ordering::Relaxed);
++    }
++    fn snap() -> (u64, u64) {
++        let h = HOOK.load(Ordering::Relaxed);
++        if h == 0 {
++            (0, 0)
++        } else {
++            // SAFETY: stored from a `fn() -> (u64, u64)`.
++            let f: fn() -> (u64, u64) = unsafe { std::mem::transmute(h) };
++            f()
++        }
++    }
++
++    #[derive(Clone, Copy, Default)]
++    pub struct Cell {
++        pub ns: u64,
++        pub calls: u64,
++        pub allocs: u64,
++        pub bytes: u64,
++    }
++    struct State {
++        stack: Vec<usize>,
++        last: Option<Instant>,
++        last_alloc: (u64, u64),
++        cells: Vec<Cell>, // [parent * N + phase]
++    }
++    thread_local! {
++        static S: RefCell<State> = RefCell::new(State { stack: vec![], last: None, last_alloc: (0, 0), cells: vec![Cell::default(); N * N] });
++    }
++    fn charge(s: &mut State, now: Instant, a: (u64, u64)) {
++        if let (Some(last), Some(&top)) = (s.last, s.stack.last()) {
++            let parent = s.stack[0]; // top-level context
++            let c = &mut s.cells[parent * N + top];
++            c.ns += now.duration_since(last).as_nanos() as u64;
++            c.allocs += a.0 - s.last_alloc.0;
++            c.bytes += a.1 - s.last_alloc.1;
++        }
++        s.last = Some(now);
++        s.last_alloc = a;
++    }
++    pub struct Guard;
++    pub fn span(p: Ph) -> Guard {
++        let now = Instant::now();
++        let a = snap();
++        S.with(|s| {
++            let mut s = s.borrow_mut();
++            charge(&mut s, now, a);
++            let parent = s.stack.first().copied().unwrap_or(p as usize);
++            s.cells[parent * N + p as usize].calls += 1;
++            s.stack.push(p as usize);
++        });
++        Guard
++    }
++    impl Drop for Guard {
++        fn drop(&mut self) {
++            let now = Instant::now();
++            let a = snap();
++            S.with(|s| {
++                let mut s = s.borrow_mut();
++                charge(&mut s, now, a);
++                s.stack.pop();
++            });
++        }
++    }
++    pub fn depth() -> usize {
++        S.with(|s| s.borrow().stack.len())
++    }
++    pub fn reset() {
++        S.with(|s| {
++            let mut s = s.borrow_mut();
++            s.cells.iter_mut().for_each(|c| *c = Cell::default());
++            s.stack.clear();
++            s.last = None;
++        });
++    }
++    /// (top-level context, phase, ns, calls, allocs, bytes) for nonzero cells.
++    pub fn take() -> Vec<(usize, usize, u64, u64, u64, u64)> {
++        S.with(|s| {
++            let s = s.borrow();
++            let mut v = vec![];
++            for p in 0..N {
++                for q in 0..N {
++                    let c = s.cells[p * N + q];
++                    if c.calls > 0 || c.ns > 0 {
++                        v.push((p, q, c.ns, c.calls, c.allocs, c.bytes));
++                    }
++                }
++            }
++            v
++        })
++    }
++}
++
++#[cfg(not(feature = "prof"))]
++mod imp {
++    use super::*;
++    pub struct Guard;
++    #[inline(always)]
++    pub fn span(_p: Ph) -> Guard {
++        Guard
++    }
++    pub fn set_alloc_hook(_f: fn() -> (u64, u64)) {}
++    pub fn depth() -> usize {
++        0
++    }
++    pub fn reset() {}
++    pub fn take() -> Vec<(usize, usize, u64, u64, u64, u64)> {
++        vec![]
++    }
++}
++pub use imp::*;
+--- a/crates/tensor4all-tensorci/src/tensorci2.rs
++++ b/crates/tensor4all-tensorci/src/tensorci2.rs
+@@ -1304,8 +1304,10 @@
+     where
+         F: Fn(&MultiIndex) -> T,
+     {
++        let _fs = crate::prof::span(crate::prof::Ph::FillSites);
+         let n = self.len();
+         for b in 0..n {
++            let _ev = crate::prof::span(crate::prof::Ph::FsEval);
+             let i_kron = self.kronecker_i(b);
+             let j_set_b = self.j_set[b].clone();
+ 
+@@ -1398,6 +1400,8 @@
+                     continue;
+                 }
+ 
++                drop(_ev);
++                let _sv = crate::prof::span(crate::prof::Ph::FsSolve);
+                 // Solve P^T * X_t = Pi1^T through the configured tensor backend.
+                 let p_t = transpose(&p_mat);
+                 let pi1_t = transpose(&pi1);
+@@ -1407,6 +1411,8 @@
+                         message: format!("one-site interpolation solve failed: {err}"),
+                     })?;
+ 
++                drop(_sv);
++                let _as = crate::prof::span(crate::prof::Ph::FsAssemble);
+                 // X = X_t^T → shape (ni, np) = (|I_b|*d_b, |I_{b+1}|)
+                 let mut tensor = tensor3_zeros(left_dim, site_dim, right_dim)?;
+                 for l in 0..left_dim {
+@@ -2177,7 +2183,10 @@
+         tci.fill_site_tensors_on_session(&f, linalg)?;
+ 
+         // Global pivot search
++        let g = crate::prof::span(crate::prof::Ph::ToTT);
+         let tt = tci.to_tensor_train()?;
++        drop(g);
++        let _gl = crate::prof::span(crate::prof::Ph::Global);
+         let input = GlobalPivotSearchInput {
+             local_dims: tci.local_dims.clone(),
+             current_tt: tt,
+@@ -2199,7 +2208,9 @@
+         let error_normalized = error / error_normalization;
+         errors.push(error_normalized);
+ 
++        drop(_gl);
+         let n_global = search.pivots.len();
++        let _g = crate::prof::span(crate::prof::Ph::AddGlobal);
+         tci.add_global_pivots(&search.pivots)?;
+         nglobal_pivots_history.push(n_global);
+ 
+@@ -2235,6 +2246,7 @@
+     // 1. Remove unnecessary pivots added by global pivots
+     // 2. Compute site tensors
+     let (_, abs_tol) = options.sweep_tolerance(tci.max_sample_value)?;
++    let _fin = crate::prof::span(crate::prof::Ph::Final1Site);
+     tci.sweep1site_on_session(
+         &f,
+         true,
+@@ -2244,6 +2256,7 @@
+         true,
+         linalg,
+     )?;
++    drop(_fin);
+ 
+     Ok(TCI2OptimizationResult {
+         tci,
+@@ -2282,6 +2295,8 @@
+     F: Fn(&MultiIndex) -> T,
+     B: Fn(&[MultiIndex]) -> Vec<T>,
+ {
++    let _panel = crate::prof::span(crate::prof::Ph::Panel);
++    let g = crate::prof::span(crate::prof::Ph::PanelSets);
+     // Build combined index sets, including extra sets from history
+     let mut i_combined = tci.kronecker_i(b);
+     let mut j_combined = tci.kronecker_j(b + 1);
+@@ -2298,6 +2313,7 @@
+         }
+     }
+ 
++    drop(g);
+     if i_combined.is_empty() || j_combined.is_empty() {
+         return Ok(());
+     }
+@@ -2312,6 +2328,7 @@
+         let mut pi = Matrix::zeros(i_combined.len(), j_combined.len());
+ 
+         if let Some(batch_fn) = context.batched_f {
++            let g = crate::prof::span(crate::prof::Ph::PanelIdx);
+             let mut all_indices: Vec<MultiIndex> = Vec::with_capacity(matrix_len);
+             for i_multi in &i_combined {
+                 for j_multi in &j_combined {
+@@ -2321,7 +2338,11 @@
+                 }
+             }
+ 
++            drop(g);
++            let g = crate::prof::span(crate::prof::Ph::PanelBatch);
+             let values = batch_fn(&all_indices);
++            drop(g);
++            let _g = crate::prof::span(crate::prof::Ph::PanelFill);
+             if values.len() != all_indices.len() {
+                 return Err(callback_length_mismatch(values.len(), all_indices.len()));
+             }
+@@ -2347,6 +2368,7 @@
+             }
+         }
+ 
++        let _g = crate::prof::span(crate::prof::Ph::Luci);
+         linalg.luci_factors_owned(
+             pi,
+             Some(RrLUOptions {
+@@ -2392,12 +2414,15 @@
+ 
+     // Update I and J sets. See `non_empty_or_first`: a numerically zero
+     // submatrix must not empty the sets.
++    let g = crate::prof::span(crate::prof::Ph::SetsUpdate);
+     let row_indices = non_empty_or_first(&factors.row_indices);
+     let col_indices = non_empty_or_first(&factors.col_indices);
+ 
+     tci.i_set[b + 1] = row_indices.iter().map(|&i| i_combined[i].clone()).collect();
+     tci.j_set[b] = col_indices.iter().map(|&j| j_combined[j].clone()).collect();
+ 
++    drop(g);
++    let _g = crate::prof::span(crate::prof::Ph::SiteUpd);
+     // Skip site tensor update if extra sets were used (tensors will be
+     // filled separately by fill_site_tensors after the sweep).
+     if !context.extra_i_set.is_empty() || !context.extra_j_set.is_empty() {
+--- a/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
++++ b/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
+@@ -496,6 +496,8 @@
+     /// `max_points_per_call` points (a deterministic split), and the results are
+     /// inserted into the cache.
+     fn entries(&mut self, requests: &[(&[usize], usize, usize)]) -> Vec<T> {
++        let _all = crate::prof::span(crate::prof::Ph::EntAll);
++        let lk = crate::prof::span(crate::prof::Ph::EntLookup);
+         let scratch = &mut self.scratch;
+         scratch.request_slots.clear();
+         scratch.slots.clear();
+@@ -531,6 +533,7 @@
+             }
+         }
+ 
++        drop(lk);
+         let mut start = 0;
+         while start < n_misses {
+             let end = start.saturating_add(self.max_points_per_call).min(n_misses);
+@@ -539,7 +542,10 @@
+             scratch
+                 .out
+                 .resize(chunk.len() * self.block_len, T::default());
++            let cb = crate::prof::span(crate::prof::Ph::EntCb);
+             (self.source)(chunk, &mut scratch.out);
++            drop(cb);
++            let _ins = crate::prof::span(crate::prof::Ph::EntInsert);
+             self.stats.source_points += chunk.len();
+             for (point, block) in chunk.iter().zip(scratch.out.chunks_exact(self.block_len)) {
+                 let block: Arc<[T]> = block.into();
+@@ -551,6 +557,7 @@
+             start = end;
+         }
+ 
++        let _vals = crate::prof::span(crate::prof::Ph::EntValues);
+         let mut values = Vec::with_capacity(requests.len());
+         for (&(_, i, j), &slot) in requests.iter().zip(&scratch.request_slots) {
+             let block = match &scratch.slots[slot] {
+@@ -855,10 +862,12 @@
+     let state = RefCell::new(SourceState::new(source, shape, &local_dims)?);
+ 
+     let single = |index: &MultiIndex| -> T {
++        let _s = crate::prof::span(crate::prof::Ph::Single);
+         let request = (&index[1..=n_physical], index[0], index[n_physical + 1]);
+         state.borrow_mut().entries(&[request])[0]
+     };
+     let batched = |indices: &[MultiIndex]| -> Vec<T> {
++        let _b = crate::prof::span(crate::prof::Ph::BatchWrap);
+         let requests: Vec<_> = indices
+             .iter()
+             .map(|index| (&index[1..=n_physical], index[0], index[n_physical + 1]))
