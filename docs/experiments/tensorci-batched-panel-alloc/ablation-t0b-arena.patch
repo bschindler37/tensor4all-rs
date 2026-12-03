@@ -1,0 +1,87 @@
+diff --git a/crates/tensor4all-tensorci/src/tensorci2/matrix.rs b/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
+index e0323fbc..0a0871d0 100644
+--- a/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
++++ b/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
+@@ -428,7 +428,9 @@ where
+     T: Scalar,
+ {
+     source: F,
+-    cache: MultiIndexCache<Arc<[T]>>,
++    cache: MultiIndexCache<usize>,
++    /// Contiguous storage of all evaluated blocks; the cache maps a point to its offset.
++    arena: Vec<T>,
+     rows: usize,
+     block_len: usize,
+     max_points_per_call: usize,
+@@ -447,8 +449,8 @@ struct Scratch<T> {
+     /// Pooled coordinate vectors of the missing points; only the first
+     /// `n_misses` of the current call are meaningful.
+     miss_points: Vec<MultiIndex>,
+-    /// Payloads of the missing points, in first-occurrence order.
+-    miss_blocks: Vec<Arc<[T]>>,
++    /// Arena offsets of the missing points, in first-occurrence order.
++    miss_blocks: Vec<usize>,
+     /// Output buffer handed to the callback.
+     out: Vec<T>,
+ }
+@@ -478,8 +480,10 @@ impl<T> Scratch<T> {
+ 
+ /// How a distinct point of one request batch is obtained.
+ enum PointSlot<T> {
+-    Ready(Arc<[T]>),
++    Ready(usize),
+     Missing(usize),
++    #[allow(dead_code)]
++    Phantom(std::marker::PhantomData<T>),
+ }
+ 
+ impl<T, F> SourceState<T, F>
+@@ -501,6 +505,7 @@ where
+         Ok(Self {
+             source,
+             cache,
++            arena: Vec::new(),
+             rows: shape.rows,
+             block_len,
+             max_points_per_call,
+@@ -525,7 +530,7 @@ where
+         // The solver only requests in-range points, so a cache key error cannot
+         // occur; it would be treated as a miss.
+         let mut resolve =
+-            |scratch: &mut Scratch<T>, cache: &mut MultiIndexCache<Arc<[T]>>, x: &[usize]| {
++            |scratch: &mut Scratch<T>, cache: &mut MultiIndexCache<usize>, x: &[usize]| {
+                 let slot = scratch.slots.len();
+                 match cache.get(x).ok().flatten() {
+                     Some(block) => scratch.slots.push(PointSlot::Ready(block)),
+@@ -563,22 +568,24 @@ where
+             (self.source)(chunk, &mut scratch.out);
+             self.stats.source_points += chunk.len();
+             for (point, block) in chunk.iter().zip(scratch.out.chunks_exact(self.block_len)) {
+-                let block: Arc<[T]> = block.into();
++                let offset = self.arena.len();
++                self.arena.extend_from_slice(block);
+                 // An insert fails only for an invalid key, which cannot
+                 // happen for a point the callback was just asked about.
+-                let _ = self.cache.insert(point, block.clone());
+-                scratch.miss_blocks.push(block);
++                let _ = self.cache.insert(point, offset);
++                scratch.miss_blocks.push(offset);
+             }
+             start = end;
+         }
+ 
+         let mut values = Vec::with_capacity(requests.len());
+         for (&(_, i, j), &slot) in requests.iter().zip(&scratch.request_slots) {
+-            let block = match &scratch.slots[slot] {
+-                PointSlot::Ready(block) => block,
+-                PointSlot::Missing(m) => &scratch.miss_blocks[*m],
++            let offset = match &scratch.slots[slot] {
++                PointSlot::Ready(offset) => *offset,
++                PointSlot::Missing(m) => scratch.miss_blocks[*m],
++                PointSlot::Phantom(_) => unreachable!(),
+             };
+-            values.push(block[i + self.rows * j]);
++            values.push(self.arena[offset + i + self.rows * j]);
+         }
+         self.stats.entry_requests += requests.len();
+         self.stats.cache_hits += requests.len() - n_misses;

@@ -98,6 +98,39 @@ Inside `TTCache::evaluate_many`, malloc, free and `Vec` collection are 52–67 %
 
 These are synthetic, small fits, which overweight the global search: in the downstream profile it was 0–6 % of ordinary fits and 16–46 % of fused fits.
 
+## Matrix entry: where the gap is, and three internal variants (`results-t0b-*.csv`)
+
+**Same chain, cached adapter.** The run in `results-t0b-chain.csv` adds a sixth arm, `batched_cached_chain`. It is a scalar `crossinterpolate2` on the `L + 2` chain `[1, d.., 1]`, with a caller-side `MultiIndexCache` keyed on the physical point: #1463's adapter B, but with the core cache instead of a `HashMap<Vec<usize>>`. It reproduces the 1 × 1 matrix fit exactly, with the same sweeps, final errors and evaluations. The gap to the scalar fit therefore splits into two parts:
+
+| case | cached scalar | cached, `L + 2` chain | matrix 1 × 1 | chain | matrix over chain adapter |
+|---|---|---|---|---|---|
+| lorentz5d_d10 | 7.80 | 9.65 | 11.97 | +24 % | +24 % |
+| grouped3x4_d2 | 6.75 | 8.88 | 10.26 | +32 % | +16 % |
+| quantics20_d2 | 14.73 | 18.62 | 19.78 | +26 % | +6 % |
+| grouped3x8_d2 | 52.66 | 54.90 | 63.96 | +4 % | +17 % |
+
+Times are median ms, one run.
+
+**Three internal variants of `SourceState::entries`.** Each was applied locally, measured, and reverted. In all three, ranks, sweeps, final errors, evaluations and entry requests are identical to the baseline in every row.
+
+| variant | patch | results | matrix arms | unchanged arms (noise) |
+|---|---|---|---|---|
+| multi-request calls through `MultiIndexCache::evaluate_batched` (integer-key dedup) | [ablation-t0b-evaluate-batched.patch](ablation-t0b-evaluate-batched.patch) | [csv](results-t0b-evaluate-batched.csv) | 0.93–1.03 | 0.98–1.12 |
+| one lookup per request, a hit read at once, only misses deduplicated | [ablation-t0b-direct-lookup.patch](ablation-t0b-direct-lookup.patch) | [csv](results-t0b-direct-lookup.csv) | 0.93–1.01 | 0.98–1.03 |
+| **blocks in one contiguous arena, the cache maps a point to its offset (no `Arc` per point)** | [ablation-t0b-arena.patch](ablation-t0b-arena.patch) | [csv](results-t0b-arena.csv) | **0.89–0.98** | 0.98–1.00 |
+
+Ratios are new / baseline median. The first two are compared with `results-t0b.csv`, the arena variant with `results-t0b-chain.csv`. The direct-lookup patch was built on top of the first variant and still carries its unused `flat` buffer, which causes a compiler warning but has no effect.
+
+With one run per arm, the first two variants show no gain beyond the noise. Effects below about 10 % cannot be excluded for them.
+
+The arena variant was measured in a quiet run, with a noise floor of about 2 %. It improves every matrix arm:
+- 1 × 1 lorentz: 11.97 → 10.61 ms;
+- 2 × 2, 24 binary sites: 165.8 → 146.8 ms.
+
+That is about half of the matrix entry's gap to the chain adapter. Per hit, the baseline clones and drops an `Arc<[T]>` and follows its pointer; the arena reads at an offset.
+
+**Open point of the arena variant.** The patch ignores the cache's retained-byte limit. `MultiIndexCache` evicts entries at the limit, and an evicted offset would leave its block in the arena. A real change needs the arena's own byte bound, for example append-only admission within the same budget, with blocks over the limit kept only for the current call. It also needs retained-byte accounting that covers the arena.
+
 ## Downstream context (not reproducible without the downstream crates)
 
 [`downstream/`](downstream/) holds a phase profile of `crossinterpolate2_matrix` fits from a downstream integrator. The fits are complex-valued, with blocks of 2 × 2 to 4 × 4, D = 3 and tol 1e-8. The profile was taken with an instrumented copy of tensorci at `e66705d` ([instrumentation-e66705d.patch](downstream/instrumentation-e66705d.patch)), single-threaded.

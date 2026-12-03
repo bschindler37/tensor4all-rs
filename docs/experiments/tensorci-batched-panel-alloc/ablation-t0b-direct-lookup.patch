@@ -1,0 +1,87 @@
+diff --git a/crates/tensor4all-tensorci/src/tensorci2/matrix.rs b/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
+index e0323fbc..e1cd5b51 100644
+--- a/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
++++ b/crates/tensor4all-tensorci/src/tensorci2/matrix.rs
+@@ -451,6 +451,8 @@ struct Scratch<T> {
+     miss_blocks: Vec<Arc<[T]>>,
+     /// Output buffer handed to the callback.
+     out: Vec<T>,
++    /// Column-major `(n_physical, n_requests)` copy of the requested points.
++    flat: Vec<usize>,
+ }
+ 
+ impl<T> Scratch<T> {
+@@ -461,6 +463,7 @@ impl<T> Scratch<T> {
+             miss_points: Vec::new(),
+             miss_blocks: Vec::new(),
+             out: Vec::new(),
++            flat: Vec::new(),
+         }
+     }
+ 
+@@ -517,6 +520,9 @@ where
+     /// `max_points_per_call` points (a deterministic split), and the results are
+     /// inserted into the cache.
+     fn entries(&mut self, requests: &[(&[usize], usize, usize)]) -> Vec<T> {
++        if requests.len() > 1 {
++            return self.entries_batched(requests);
++        }
+         let scratch = &mut self.scratch;
+         scratch.request_slots.clear();
+         scratch.slots.clear();
+@@ -585,6 +591,55 @@ where
+         values
+     }
+ 
++    /// Multi-request path, variant 2: one cache lookup per request; a hit is
++    /// read at once, only misses are deduplicated and evaluated.
++    fn entries_batched(&mut self, requests: &[(&[usize], usize, usize)]) -> Vec<T> {
++        let rows = self.rows;
++        let mut values = vec![T::default(); requests.len()];
++        let mut miss_of: FxHashMap<&[usize], usize> = FxHashMap::default();
++        let mut pending: Vec<(usize, usize)> = Vec::new(); // (request, miss slot)
++        let mut n_misses = 0;
++        for (r, &(x, i, j)) in requests.iter().enumerate() {
++            match self.cache.get(x).ok().flatten() {
++                Some(block) => values[r] = block[i + rows * j],
++                None => {
++                    let slot = *miss_of.entry(x).or_insert_with(|| {
++                        self.scratch.push_miss(n_misses, x);
++                        n_misses += 1;
++                        n_misses - 1
++                    });
++                    pending.push((r, slot));
++                }
++            }
++        }
++        if n_misses > 0 {
++            let scratch = &mut self.scratch;
++            scratch.miss_blocks.clear();
++            let mut start = 0;
++            while start < n_misses {
++                let end = start.saturating_add(self.max_points_per_call).min(n_misses);
++                let chunk = &scratch.miss_points[start..end];
++                scratch.out.clear();
++                scratch.out.resize(chunk.len() * self.block_len, T::default());
++                (self.source)(chunk, &mut scratch.out);
++                for (point, block) in chunk.iter().zip(scratch.out.chunks_exact(self.block_len)) {
++                    let block: Arc<[T]> = block.into();
++                    let _ = self.cache.insert(point, block.clone());
++                    scratch.miss_blocks.push(block);
++                }
++                start = end;
++            }
++            for &(r, slot) in &pending {
++                let (_, i, j) = requests[r];
++                values[r] = scratch.miss_blocks[slot][i + rows * j];
++            }
++        }
++        self.stats.source_points += n_misses;
++        self.stats.entry_requests += requests.len();
++        self.stats.cache_hits += requests.len() - n_misses;
++        values
++    }
++
+     fn finished_stats(&self) -> MatrixSamplingStats {
+         let retained_bytes = self.cache.retained_bytes();
+         let payload_bytes = self
